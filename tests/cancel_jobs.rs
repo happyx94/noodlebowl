@@ -274,7 +274,9 @@ async fn cancel_prompts_stops_at_first_error() {
     assert_eq!(prompt_id, "a");
     assert!(cancelled.is_empty());
     assert_eq!(source.status(), Some(500));
-    assert!(err.to_string().contains("cancel a: "), "{err}");
+    assert_eq!(err.to_string(), "cancel a failed");
+    let cause = std::error::Error::source(&err).expect("no source");
+    assert!(cause.to_string().starts_with("HTTP 500"), "{cause}");
     assert_eq!(f.st().jobs_calls, 1);
 }
 
@@ -303,7 +305,12 @@ async fn cancel_prompts_keeps_what_was_done_before_an_error() {
 async fn cancel_prompts_no_ids_and_empty_id() {
     let f = Fake::new().await;
     let c = f.client();
-    assert!(c.cancel_prompts(&[]).await.unwrap().is_empty());
+    assert!(
+        c.cancel_prompts(Vec::<String>::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         c.cancel_prompts(&["a", ""]).await,
         Err(Error::InvalidArgument(_))
@@ -498,7 +505,7 @@ async fn cancel_jobs_calls() {
         matches!(&err, Error::InvalidArgument(m) if m.contains("NOT-A-UUID")),
         "{err:?}"
     );
-    assert!(!c.cancel_jobs(&[]).await.unwrap());
+    assert!(!c.cancel_jobs(Vec::<String>::new()).await.unwrap());
     assert!(matches!(
         c.cancel_job("").await,
         Err(Error::InvalidArgument(_))
@@ -560,6 +567,7 @@ async fn routes_use_api_prefix() {
     assert_eq!(s.take(), ["GET /comfy/api/queue"]);
     assert!(
         c.view_url(&FileRef::new("a.png", ""))
+            .as_str()
             .contains("/comfy/api/view?")
     );
 }
@@ -599,7 +607,11 @@ async fn routes_fall_back_on_old_server() {
         b"PNG"
     );
     assert_eq!(s.take(), ["GET /queue", "GET /view"]);
-    assert!(!c.view_url(&FileRef::new("a.png", "")).contains("/api/"));
+    assert!(
+        !c.view_url(&FileRef::new("a.png", ""))
+            .as_str()
+            .contains("/api/")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

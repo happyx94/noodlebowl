@@ -1,7 +1,9 @@
 name: Release
 
 # Push a tag like v0.1.0 to publish. The tag has to match the version in Cargo.toml.
-# crates.io trusted publishing must be set up for this repo and workflow first.
+# crates.io trusted publishing can't do a crate's first publish. The first version was published by
+# hand, then this repo and workflow were added as its trusted publisher. For that first tag the
+# "already on crates.io" check skips the publish and the job only makes the GitHub release.
 
 on:
   push:

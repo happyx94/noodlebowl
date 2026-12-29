@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use crate::client::Client;
+use crate::client::{Client, strings};
 use crate::error::{Error, ExecutionFailed, HttpError, Result};
 use crate::json::{self, is_job_id};
 use crate::models::{OutputFile, files_in};
@@ -304,7 +304,11 @@ impl Client {
     /// them was running or pending. The server only takes canonical lowercase UUIDs and refuses the whole
     /// batch otherwise, so ids are checked here first and nothing is sent if one is malformed. With no ids it
     /// returns `false` without a request.
-    pub async fn cancel_jobs(&self, ids: &[&str]) -> Result<bool> {
+    pub async fn cancel_jobs(
+        &self,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<bool> {
+        let ids = strings(ids);
         if ids.is_empty() {
             return Ok(false);
         }

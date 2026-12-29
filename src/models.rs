@@ -51,6 +51,7 @@ impl fmt::Display for FileRef {
 
 /// One file listed under a node's output in a history entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OutputFile {
     /// The node that produced it.
     pub node_id: String,
@@ -74,6 +75,7 @@ pub struct QueuedPrompt {
 
 /// One status message recorded in a history entry, for example `execution_start`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct StatusMessage {
     /// The message type.
     pub event: String,
@@ -83,6 +85,7 @@ pub struct StatusMessage {
 
 /// One finished (or failed) prompt from `/history`. `raw` has everything the server sent.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct HistoryEntry {
     /// The prompt id.
     pub prompt_id: String,
@@ -188,6 +191,7 @@ pub(crate) fn files_in(outputs: Option<&Value>) -> Vec<OutputFile> {
 
 /// One item in the server queue.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct QueueItem {
     /// The queue number; the lowest pending number runs next.
     pub number: i64,
@@ -199,6 +203,7 @@ pub struct QueueItem {
 
 /// The running and pending items.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct QueueState {
     /// Running prompts (one, on a stock server).
     pub running: Vec<QueueItem>,

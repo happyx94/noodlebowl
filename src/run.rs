@@ -109,7 +109,19 @@ struct CleanupGuard {
     client: Client,
     id: String,
     state: Arc<AtomicU8>,
+    handle: tokio::runtime::Handle,
     armed: bool,
+}
+
+impl CleanupGuard {
+    /// Starts cleanup in its own task, so it finishes even if the run future is dropped meanwhile.
+    fn spawn(&mut self, unsure: bool) -> tokio::task::JoinHandle<()> {
+        self.armed = false;
+        let client = self.client.clone();
+        let id = self.id.clone();
+        self.handle
+            .spawn(async move { client.clean_up(&id, unsure).await })
+    }
 }
 
 impl Drop for CleanupGuard {
@@ -118,13 +130,8 @@ impl Drop for CleanupGuard {
             return;
         }
         let st = self.state.load(Ordering::SeqCst);
-        if st == NOT_SENT {
-            return;
-        }
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            let client = self.client.clone();
-            let id = std::mem::take(&mut self.id);
-            h.spawn(async move { client.clean_up(&id, st == IN_FLIGHT).await });
+        if st != NOT_SENT {
+            drop(self.spawn(st == IN_FLIGHT));
         }
     }
 }
@@ -165,21 +172,31 @@ impl Client {
             client: self.clone(),
             id: id.clone(),
             state: state.clone(),
+            handle: tokio::runtime::Handle::current(),
             armed: true,
         };
+        // A finished run wins over a cancel that arrives at the same moment.
         let res = tokio::select! {
             biased;
-            _ = token.cancelled() => Err(Error::Cancelled),
             r = self.run_inner(workflow, &id, &mut opts, &state, &token) => r,
+            _ = token.cancelled() => Err(Error::Cancelled),
         };
-        guard.armed = false;
         match res {
-            Ok(h) => Ok(h),
-            Err(e) if e.is_prompt_outcome() => Err(e),
+            Ok(h) => {
+                guard.armed = false;
+                Ok(h)
+            }
+            Err(e) if e.is_prompt_outcome() => {
+                guard.armed = false;
+                Err(e)
+            }
             Err(e) => {
                 let st = state.load(Ordering::SeqCst);
                 if st != NOT_SENT {
-                    self.clean_up(&id, st == IN_FLIGHT).await;
+                    // Spawned and awaited: dropping this future now doesn't stop the cleanup.
+                    let _ = guard.spawn(st == IN_FLIGHT).await;
+                } else {
+                    guard.armed = false;
                 }
                 if token.is_cancelled() {
                     Err(Error::Cancelled)
@@ -539,7 +556,9 @@ where
 fn transient(e: &Error) -> bool {
     match e {
         Error::Http(h) => matches!(h.status, 500 | 502 | 503 | 504),
-        Error::Transport(t) => t.is_timeout() || t.is_connect() || t.is_request() || t.is_body(),
+        Error::Transport(t) => t
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|t| t.is_timeout() || t.is_connect() || t.is_request() || t.is_body()),
         _ => false,
     }
 }

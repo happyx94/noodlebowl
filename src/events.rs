@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use serde_json::{Map, Value};
 
 use crate::error::ExecutionFailed;
@@ -10,7 +11,7 @@ use crate::models::FileRef;
 /// [`Event::Unknown`]. [`Client::run`](crate::Client::run) turns [`Event::ExecutionError`] and
 /// [`Event::ExecutionInterrupted`] into [`Error::ExecutionFailed`](crate::Error::ExecutionFailed) and
 /// [`Error::ExecutionInterrupted`](crate::Error::ExecutionInterrupted).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
     /// Queue status. `sid` is set on the first status after connecting.
@@ -81,7 +82,7 @@ pub enum Event {
         /// `image/jpeg` or `image/png`.
         mime_type: String,
         /// The image bytes.
-        data: Vec<u8>,
+        data: Bytes,
         /// The prompt, on servers that send preview metadata.
         prompt_id: Option<String>,
         /// The node, on servers that send preview metadata.
@@ -102,10 +103,114 @@ pub enum Event {
         /// The data of a text message.
         data: Value,
         /// The whole binary message.
-        binary: Vec<u8>,
+        binary: Bytes,
         /// The prompt, when the data named one.
         prompt_id: Option<String>,
     },
+}
+
+/// Binary payloads show as their length, not their bytes.
+struct Len(usize);
+
+impl std::fmt::Debug for Len {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Event::Status {
+                queue_remaining,
+                sid,
+            } => f
+                .debug_struct("Status")
+                .field("queue_remaining", queue_remaining)
+                .field("sid", sid)
+                .finish(),
+            Event::ExecutionStart { prompt_id } => f
+                .debug_struct("ExecutionStart")
+                .field("prompt_id", prompt_id)
+                .finish(),
+            Event::ExecutionCached { prompt_id, nodes } => f
+                .debug_struct("ExecutionCached")
+                .field("prompt_id", prompt_id)
+                .field("nodes", nodes)
+                .finish(),
+            Event::Executing {
+                prompt_id,
+                node_id,
+                display_node,
+            } => f
+                .debug_struct("Executing")
+                .field("prompt_id", prompt_id)
+                .field("node_id", node_id)
+                .field("display_node", display_node)
+                .finish(),
+            Event::Progress {
+                prompt_id,
+                node_id,
+                value,
+                max,
+            } => f
+                .debug_struct("Progress")
+                .field("prompt_id", prompt_id)
+                .field("node_id", node_id)
+                .field("value", value)
+                .field("max", max)
+                .finish(),
+            Event::Executed {
+                prompt_id,
+                node_id,
+                output,
+            } => f
+                .debug_struct("Executed")
+                .field("prompt_id", prompt_id)
+                .field("node_id", node_id)
+                .field("output", output)
+                .finish(),
+            Event::ExecutionSuccess { prompt_id } => f
+                .debug_struct("ExecutionSuccess")
+                .field("prompt_id", prompt_id)
+                .finish(),
+            Event::ExecutionError(e) => f.debug_tuple("ExecutionError").field(e).finish(),
+            Event::ExecutionInterrupted { prompt_id, node_id } => f
+                .debug_struct("ExecutionInterrupted")
+                .field("prompt_id", prompt_id)
+                .field("node_id", node_id)
+                .finish(),
+            Event::Preview {
+                mime_type,
+                data,
+                prompt_id,
+                node_id,
+            } => f
+                .debug_struct("Preview")
+                .field("mime_type", mime_type)
+                .field("data", &Len(data.len()))
+                .field("prompt_id", prompt_id)
+                .field("node_id", node_id)
+                .finish(),
+            Event::Text { node_id, text } => f
+                .debug_struct("Text")
+                .field("node_id", node_id)
+                .field("text", text)
+                .finish(),
+            Event::Unknown {
+                kind,
+                data,
+                binary,
+                prompt_id,
+            } => f
+                .debug_struct("Unknown")
+                .field("kind", kind)
+                .field("data", data)
+                .field("binary", &Len(binary.len()))
+                .field("prompt_id", prompt_id)
+                .finish(),
+        }
+    }
 }
 
 impl Event {
@@ -182,7 +287,7 @@ impl Event {
                 None => Event::Unknown {
                     kind,
                     data,
-                    binary: Vec::new(),
+                    binary: Bytes::new(),
                     prompt_id,
                 },
             },
@@ -198,7 +303,7 @@ impl Event {
             _ => Event::Unknown {
                 kind,
                 data,
-                binary: Vec::new(),
+                binary: Bytes::new(),
                 prompt_id,
             },
         })
@@ -209,7 +314,7 @@ impl Event {
         let unknown = |kind: String| Event::Unknown {
             kind,
             data: Value::Null,
-            binary: msg.to_vec(),
+            binary: Bytes::copy_from_slice(msg),
             prompt_id: None,
         };
         if msg.len() < 4 {
@@ -226,7 +331,7 @@ impl Event {
                 let fmt = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Event::Preview {
                     mime_type: if fmt == 2 { "image/png" } else { "image/jpeg" }.into(),
-                    data: rest[4..].to_vec(),
+                    data: Bytes::copy_from_slice(&rest[4..]),
                     prompt_id: None,
                     node_id: None,
                 }
@@ -251,7 +356,7 @@ impl Event {
                 }
                 Event::Preview {
                     mime_type: mime,
-                    data: tail.to_vec(),
+                    data: Bytes::copy_from_slice(tail),
                     prompt_id: json::opt_string(m.get("prompt_id")),
                     node_id: json::opt_string(m.get("node_id")),
                 }
@@ -358,7 +463,7 @@ mod tests {
             Event::from_binary(&m),
             Event::Preview {
                 mime_type: "image/png".into(),
-                data: b"PNG".to_vec(),
+                data: Bytes::from_static(b"PNG"),
                 prompt_id: None,
                 node_id: None
             }

@@ -11,7 +11,7 @@ Unofficial. Not affiliated with or endorsed by Comfy Org. It talks to the server
 ```toml
 [dependencies]
 noodlebowl = "0.1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }
 ```
 
 ## Run a workflow
@@ -39,7 +39,7 @@ async fn main() -> noodlebowl::Result<()> {
 
     for out in entry.files_of_kind("images") {
         // The name comes from the server, so keep only the last part.
-        let name = out.file.filename.rsplit('/').next().unwrap_or("out.png").to_string();
+        let Some(name) = std::path::Path::new(&out.file.filename).file_name() else { continue };
         let mut f = tokio::fs::File::create(name).await?;
         client.download(&out.file, &mut f).await?;
     }
@@ -106,6 +106,8 @@ Core calls go to the `/api` paths, which every tagged ComfyUI release serves; Co
 | `free` | `POST /api/free` |
 | `jobs`, `job`, `cancel_job`, `cancel_jobs` | `/api/jobs` |
 
+JSON answers and `view` are read into memory up to 256 MiB; change that with `ClientBuilder::max_response_size`. `download` streams to any `AsyncWrite` and has no limit, so use it for big files.
+
 Responses that vary a lot between servers and custom nodes (`object_info`, history `raw`, node outputs) come back as `serde_json` values.
 
 ## Cancelling a prompt
@@ -151,7 +153,7 @@ The headers go on every request, including the websocket upgrade. A path prefix 
 
 ## TLS
 
-rustls is on by default. For the platform TLS stack use `default-features = false, features = ["native-tls"]`. With neither, only `http://` servers work.
+rustls is on by default. It uses aws-lc-rs, which builds C code, so some targets need cmake and a C toolchain. For the platform TLS stack use `default-features = false, features = ["native-tls"]`. With neither, only `http://` servers work.
 
 ## Compatibility
 

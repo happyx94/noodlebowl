@@ -20,13 +20,13 @@ pub(crate) const MAX_ERROR_BODY: usize = 4000;
 pub enum Error {
     /// The base URL given to [`Client::new`](crate::Client::new) can't be used. The message doesn't repeat the
     /// URL.
-    #[error("noodlebowl: invalid base URL: {0}")]
+    #[error("invalid base URL: {0}")]
     InvalidBaseUrl(&'static str),
     /// A bad argument, caught before any request went out.
-    #[error("noodlebowl: {0}")]
+    #[error("{0}")]
     InvalidArgument(String),
     /// The server answered with an error status.
-    #[error("noodlebowl: {0}")]
+    #[error("{0}")]
     Http(HttpError),
     /// `/prompt` refused the workflow, usually because it failed validation.
     #[error("{0}")]
@@ -35,7 +35,7 @@ pub enum Error {
     #[error("{0}")]
     ExecutionFailed(Box<ExecutionFailed>),
     /// A queued prompt was interrupted before it finished.
-    #[error("noodlebowl: prompt {prompt_id} was interrupted{}", at_node(.node_id))]
+    #[error("prompt {prompt_id} was interrupted{}", at_node(.node_id))]
     ExecutionInterrupted {
         /// The prompt.
         prompt_id: String,
@@ -44,40 +44,49 @@ pub enum Error {
     },
     /// The prompt is neither queued, running nor in history anymore. Someone removed it from the queue, or the
     /// server restarted and lost it.
-    #[error("noodlebowl: prompt {prompt_id} is no longer queued and has no history")]
+    #[error("prompt {prompt_id} is no longer queued and has no history")]
     PromptLost {
         /// The prompt.
         prompt_id: String,
     },
     /// The server doesn't have the jobs API, or the part of it that was called. `/api/jobs` and
     /// `/api/jobs/{id}` need ComfyUI 0.6.0 or newer; the cancel calls need 0.26.0 or newer.
-    #[error("noodlebowl: server doesn't support this jobs API call ({})", .0.message)]
+    #[error("server doesn't support this jobs API call ({})", .0.message)]
     JobsUnsupported(HttpError),
     /// A response this crate couldn't make sense of.
-    #[error("noodlebowl: unexpected response: {0}")]
+    #[error("unexpected response: {0}")]
     UnexpectedResponse(String),
     /// The request didn't get an answer: connection refused, reset, TLS failure and so on. The URL is removed
-    /// from the inner error.
-    #[error("noodlebowl: request failed: {0}")]
-    Transport(#[source] reqwest::Error),
-    /// The websocket broke.
-    #[error("noodlebowl: websocket error: {0}")]
-    WebSocket(#[source] tokio_tungstenite::tungstenite::Error),
+    /// from the inner error, which is available through [`std::error::Error::source`]. See
+    /// [`Error::is_timeout`] and [`Error::is_connect`].
+    #[error("request failed")]
+    Transport(#[source] BoxError),
+    /// The websocket broke. The cause is available through [`std::error::Error::source`].
+    #[error("websocket error")]
+    WebSocket(#[source] BoxError),
     /// The server or a proxy refused the websocket upgrade.
-    #[error("noodlebowl: websocket upgrade refused (HTTP {status})")]
+    #[error("websocket upgrade refused (HTTP {status})")]
     WebSocketUnsupported {
         /// The status that came back instead of 101.
         status: u16,
     },
+    /// A response body was larger than the limit set with
+    /// [`ClientBuilder::max_response_size`](crate::ClientBuilder::max_response_size). Use
+    /// [`Client::download`](crate::Client::download) to stream large files.
+    #[error("response is larger than {limit} bytes")]
+    ResponseTooLarge {
+        /// The limit in bytes.
+        limit: usize,
+    },
     /// A step took too long.
-    #[error("noodlebowl: {0} timed out")]
+    #[error("{0} timed out")]
     Timeout(&'static str),
     /// [`EventStream::next`](crate::EventStream::next) was called after the stream was closed.
-    #[error("noodlebowl: stream closed")]
+    #[error("stream closed")]
     StreamClosed,
     /// [`Client::cancel_prompts`](crate::Client::cancel_prompts) failed on `prompt_id`. `cancelled` lists the
     /// ids it cancelled before that.
-    #[error("noodlebowl: cancel {prompt_id}: {source}")]
+    #[error("cancel {prompt_id} failed")]
     CancelFailed {
         /// The id it failed on.
         prompt_id: String,
@@ -88,13 +97,13 @@ pub enum Error {
         source: Box<Error>,
     },
     /// The run's cancellation token fired.
-    #[error("noodlebowl: cancelled")]
+    #[error("cancelled")]
     Cancelled,
     /// The `on_event` callback returned this error.
-    #[error("noodlebowl: on_event stopped the run: {0}")]
+    #[error("on_event stopped the run")]
     Callback(#[source] BoxError),
-    /// Writing a download failed.
-    #[error("noodlebowl: write failed: {0}")]
+    /// Writing a download or reading a local file failed.
+    #[error("I/O error")]
     Io(#[from] std::io::Error),
     /// The workflow JSON can't be used.
     #[error("{0}")]
@@ -110,7 +119,13 @@ fn at_node(node: &Option<String>) -> String {
 
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
-        Error::Transport(e.without_url())
+        Error::Transport(Box::new(e.without_url()))
+    }
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for Error {
+    fn from(e: tokio_tungstenite::tungstenite::Error) -> Self {
+        Error::WebSocket(Box::new(e))
     }
 }
 
@@ -129,6 +144,27 @@ impl Error {
             Error::PromptRejected(p) => Some(p.status),
             Error::WebSocketUnsupported { status } => Some(*status),
             _ => None,
+        }
+    }
+
+    /// True for [`Error::Timeout`] and for requests that timed out at the transport level.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Error::Timeout(_) => true,
+            Error::Transport(e) => e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|r| r.is_timeout()),
+            _ => false,
+        }
+    }
+
+    /// True when the request failed while connecting: refused, unreachable, DNS or TLS setup.
+    pub fn is_connect(&self) -> bool {
+        match self {
+            Error::Transport(e) => e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|r| r.is_connect()),
+            _ => false,
         }
     }
 
@@ -244,7 +280,7 @@ pub struct PromptRejected {
 
 impl fmt::Display for PromptRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "noodlebowl: prompt rejected: {}", self.message)?;
+        write!(f, "prompt rejected: {}", self.message)?;
         if !self.details.is_empty() {
             write!(f, ": {}", self.details)?;
         }
@@ -291,7 +327,7 @@ impl ExecutionFailed {
 
 impl fmt::Display for ExecutionFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "noodlebowl: prompt {} failed", self.prompt_id)?;
+        write!(f, "prompt {} failed", self.prompt_id)?;
         if !self.node_id.is_empty() {
             write!(f, " at node {}", self.node_id)?;
         }
@@ -311,24 +347,24 @@ impl fmt::Display for ExecutionFailed {
 #[non_exhaustive]
 pub enum WorkflowError {
     /// Not valid JSON.
-    #[error("noodlebowl: workflow is not valid JSON: {0}")]
+    #[error("workflow is not valid JSON: {0}")]
     InvalidJson(#[source] serde_json::Error),
     /// The top level isn't an object.
-    #[error("noodlebowl: workflow JSON must be an object")]
+    #[error("workflow JSON must be an object")]
     NotAnObject,
     /// The editor's save format, not the API format.
     #[error(
-        "noodlebowl: this is an editor workflow, not the API format; in ComfyUI use Workflow > Export (API) and load that file"
+        "this is an editor workflow, not the API format; in ComfyUI use Workflow > Export (API) and load that file"
     )]
     EditorFormat,
     /// A node without `class_type`.
-    #[error("noodlebowl: node {0} has no class_type; is this an API-format workflow?")]
+    #[error("node {0} has no class_type; is this an API-format workflow?")]
     MissingClass(String),
     /// [`Workflow::set`](crate::Workflow::set) on a node that isn't there.
-    #[error("noodlebowl: no such node: {0}")]
+    #[error("no such node: {0}")]
     NoSuchNode(String),
     /// The value couldn't be turned into JSON.
-    #[error("noodlebowl: input value can't be encoded as JSON: {0}")]
+    #[error("input value can't be encoded as JSON: {0}")]
     BadValue(#[source] serde_json::Error),
 }
 
@@ -356,7 +392,7 @@ mod tests {
         assert_eq!(p.error_type, "prompt_outputs_failed_validation");
         assert_eq!(
             p.to_string(),
-            "noodlebowl: prompt rejected: Prompt outputs failed validation (nodes 2, 10)"
+            "prompt rejected: Prompt outputs failed validation (nodes 2, 10)"
         );
         assert!(matches!(prompt_error(502, b"bad gateway"), Error::Http(_)));
         assert!(matches!(
@@ -371,10 +407,7 @@ mod tests {
             prompt_id: "p".into(),
             node_id: Some("3".into()),
         };
-        assert_eq!(
-            e.to_string(),
-            "noodlebowl: prompt p was interrupted at node 3"
-        );
+        assert_eq!(e.to_string(), "prompt p was interrupted at node 3");
         let f = ExecutionFailed {
             prompt_id: "p".into(),
             node_id: "4".into(),
@@ -384,7 +417,7 @@ mod tests {
         };
         assert_eq!(
             f.to_string(),
-            "noodlebowl: prompt p failed at node 4 (KSampler): out of memory"
+            "prompt p failed at node 4 (KSampler): out of memory"
         );
     }
 }

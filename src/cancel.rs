@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
-use crate::client::{CANCEL_JOBS_API, CANCEL_LEGACY, Client};
+use crate::client::{CANCEL_JOBS_API, CANCEL_LEGACY, Client, strings};
 use crate::error::{Error, Result};
 use crate::json::is_job_id;
 use crate::models::{QueueItem, QueueState};
@@ -89,15 +89,19 @@ impl Client {
     /// Otherwise it stops at the first failed cancel with [`Error::CancelFailed`], which names the id it failed
     /// on and lists the ids cancelled before it. As with `cancel_prompt`, the error doesn't prove that id
     /// wasn't cancelled.
-    pub async fn cancel_prompts(&self, prompt_ids: &[&str]) -> Result<Vec<String>> {
+    pub async fn cancel_prompts(
+        &self,
+        prompt_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<String>> {
+        let given = strings(prompt_ids);
         let mut seen = HashSet::new();
         let mut uniq = Vec::new();
-        for id in prompt_ids {
+        for id in &given {
             if id.is_empty() {
                 return Err(Error::InvalidArgument("empty prompt id".into()));
             }
-            if seen.insert(*id) {
-                uniq.push(*id);
+            if seen.insert(id.as_str()) {
+                uniq.push(id.as_str());
             }
         }
         if uniq.is_empty() {

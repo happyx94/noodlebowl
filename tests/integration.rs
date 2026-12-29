@@ -205,7 +205,7 @@ async fn upload_run_download() {
         data.len() as u64
     );
 
-    let recent = c.history(5, 0).await.unwrap();
+    let recent = c.history(Some(5), None).await.unwrap();
     assert!(
         recent.iter().any(|e| e.prompt_id == h.prompt_id),
         "run missing from recent history"

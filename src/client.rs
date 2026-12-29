@@ -26,6 +26,9 @@ pub(crate) const CANCEL_LEGACY: u8 = 2;
 
 const MAX_ERROR_READ: usize = 64 << 10;
 
+/// The default for `ClientBuilder::max_response_size`: 256 MiB.
+pub(crate) const DEFAULT_MAX_RESPONSE_SIZE: usize = 256 << 20;
+
 pub(crate) type ErrorFn = fn(u16, &[u8]) -> Error;
 
 /// A client for one ComfyUI server. Cheap to clone; clones share the connection pool and what the client has
@@ -40,6 +43,8 @@ pub(crate) struct Inner {
     pub(crate) client_id: String,
     pub(crate) headers: HeaderMap,
     pub(crate) http: reqwest::Client,
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) max_response_size: usize,
     /// Which paths the server answers on: ROUTES_UNKNOWN, ROUTES_API or ROUTES_LEGACY.
     pub(crate) routes: AtomicU8,
     /// Whether the server has the jobs cancel call: CANCEL_UNKNOWN, CANCEL_JOBS_API or CANCEL_LEGACY.
@@ -58,13 +63,34 @@ impl std::fmt::Debug for Client {
 }
 
 /// Builds a [`Client`].
-#[derive(Debug)]
 pub struct ClientBuilder {
     base: String,
     headers: Vec<(String, String)>,
     client_id: Option<String>,
     connect_timeout: Option<Duration>,
     user_agent: Option<String>,
+    max_response_size: usize,
+}
+
+impl std::fmt::Debug for ClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The base URL and header values may carry secrets, so only header names are shown.
+        struct Headers<'a>(&'a [(String, String)]);
+        impl std::fmt::Debug for Headers<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map()
+                    .entries(self.0.iter().map(|(k, _)| (k, "<redacted>")))
+                    .finish()
+            }
+        }
+        f.debug_struct("ClientBuilder")
+            .field("headers", &Headers(&self.headers))
+            .field("client_id", &self.client_id)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("user_agent", &self.user_agent)
+            .field("max_response_size", &self.max_response_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientBuilder {
@@ -89,6 +115,14 @@ impl ClientBuilder {
         self
     }
 
+    /// The largest response body read into memory, 256 MiB by default. Bigger answers fail with
+    /// [`Error::ResponseTooLarge`]. It covers JSON answers and [`Client::view`]; [`Client::download`] streams
+    /// and has no limit. Websocket messages have their own limit of 64 MiB.
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = bytes;
+        self
+    }
+
     /// Sets the User-Agent header.
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
         self.user_agent = Some(ua.into());
@@ -107,7 +141,10 @@ impl ClientBuilder {
             value.set_sensitive(true);
             headers.append(name, value);
         }
-        let mut hb = reqwest::Client::builder().redirect(same_origin_redirects());
+        // HTTP/1.1 only: the websocket upgrade needs it, even when another crate turns on reqwest's http2.
+        let mut hb = reqwest::Client::builder()
+            .redirect(same_origin_redirects())
+            .http1_only();
         if let Some(d) = self.connect_timeout {
             hb = hb.connect_timeout(d);
         }
@@ -125,6 +162,8 @@ impl ClientBuilder {
                     .unwrap_or_else(new_uuid),
                 headers,
                 http,
+                connect_timeout: self.connect_timeout,
+                max_response_size: self.max_response_size,
                 routes: AtomicU8::new(ROUTES_UNKNOWN),
                 jobs_cancel: AtomicU8::new(CANCEL_UNKNOWN),
                 targeted: AtomicU8::new(0),
@@ -279,6 +318,7 @@ impl Client {
             client_id: None,
             connect_timeout: None,
             user_agent: None,
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
         }
     }
 
@@ -361,7 +401,11 @@ impl Client {
 
     /// Removes pending prompts. Running prompts aren't touched; see [`Client::interrupt`] and
     /// [`Client::cancel_prompt`].
-    pub async fn delete_from_queue(&self, prompt_ids: &[&str]) -> Result<()> {
+    pub async fn delete_from_queue(
+        &self,
+        prompt_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<()> {
+        let prompt_ids = strings(prompt_ids);
         self.call(
             Method::POST,
             &["queue"],
@@ -400,16 +444,20 @@ impl Client {
 
     // --- History and outputs ---
 
-    /// History entries, oldest first, in the order the server keeps them. `max_items` of 0 means no limit. With
-    /// `max_items > 0` and offset 0 you get the newest entries; a positive offset counts from the oldest entry
-    /// instead, which is how the server pages.
-    pub async fn history(&self, max_items: usize, offset: usize) -> Result<Vec<HistoryEntry>> {
+    /// History entries, oldest first, in the order the server keeps them. `None` for `max_items` means no
+    /// limit. With a limit and no offset you get the newest entries; an offset counts from the oldest entry
+    /// instead (`Some(0)` is the oldest), which is how the server pages.
+    pub async fn history(
+        &self,
+        max_items: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<HistoryEntry>> {
         let mut q = Vec::new();
-        if max_items > 0 {
-            q.push(("max_items", max_items.to_string()));
+        if let Some(n) = max_items {
+            q.push(("max_items", n.to_string()));
         }
-        if offset > 0 {
-            q.push(("offset", offset.to_string()));
+        if let Some(o) = offset {
+            q.push(("offset", o.to_string()));
         }
         let data = self
             .call_bytes(Method::GET, &["history"], &q, None, http_error)
@@ -445,7 +493,11 @@ impl Client {
     }
 
     /// Removes entries from history.
-    pub async fn delete_history(&self, prompt_ids: &[&str]) -> Result<()> {
+    pub async fn delete_history(
+        &self,
+        prompt_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<()> {
+        let prompt_ids = strings(prompt_ids);
         self.call(
             Method::POST,
             &["history"],
@@ -470,17 +522,15 @@ impl Client {
         .map(drop)
     }
 
-    /// Downloads a file into memory. Use [`Client::download`] for large files such as videos.
+    /// Downloads a file into memory, up to [`ClientBuilder::max_response_size`]. Use [`Client::download`] for
+    /// large files such as videos.
     pub async fn view(&self, file: &FileRef) -> Result<Bytes> {
-        let mut resp = self.view_response(file).await?;
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(Bytes::from(buf))
+        let resp = self.view_response(file).await?;
+        read_capped(resp, self.inner.max_response_size).await
     }
 
-    /// Streams a file to `out` and returns the number of bytes written.
+    /// Streams a file to `out` and returns the number of bytes written. This is the way to fetch large files:
+    /// nothing is held in memory and [`ClientBuilder::max_response_size`] doesn't apply.
     pub async fn download<W: AsyncWrite + Unpin + ?Sized>(
         &self,
         file: &FileRef,
@@ -511,12 +561,10 @@ impl Client {
 
     /// The `/api/view` URL for a file (or `/view` once the client has found an old server), for handing to an
     /// image loader. It doesn't carry the headers set with [`ClientBuilder::header`].
-    pub fn view_url(&self, file: &FileRef) -> String {
+    pub fn view_url(&self, file: &FileRef) -> Url {
         let legacy = self.inner.routes.load(Ordering::SeqCst) == ROUTES_LEGACY;
-        match self.api_url(&["view"], &view_query(file), legacy) {
-            Ok(u) => u.to_string(),
-            Err(_) => String::new(),
-        }
+        self.api_url(&["view"], &view_query(file), legacy)
+            .expect("the view path has no empty or dot segments")
     }
 
     // --- Uploads ---
@@ -607,7 +655,7 @@ impl Client {
                     .multipart(form()?))
             })
             .await?;
-        let v = read_json(resp, http_error).await?;
+        let v = read_json(resp, http_error, self.inner.max_response_size).await?;
         json::file_ref_from(v.as_object(), &folder)
             .ok_or_else(|| Error::UnexpectedResponse("upload response has no file name".into()))
     }
@@ -783,7 +831,7 @@ impl Client {
                 ))
             })
             .await?;
-        read_bytes(resp, on_error).await
+        read_bytes(resp, on_error, self.inner.max_response_size).await
     }
 
     /// Calls exactly `path`, for routes that only exist under /api (the jobs API).
@@ -800,7 +848,7 @@ impl Client {
             .json_request(method, self.url(path, query)?, enc.as_ref())
             .send()
             .await?;
-        let data = read_bytes(resp, on_error).await?;
+        let data = read_bytes(resp, on_error, self.inner.max_response_size).await?;
         parse_json(&data)
     }
 
@@ -916,13 +964,13 @@ pub(crate) async fn read_limited(mut resp: Response, max: usize) -> Vec<u8> {
 
 /// Returns a 2xx body, checked to be JSON (or empty); other statuses become errors. JSON is checked whatever
 /// the Content-Type says: a proxy login page served with 200 must not read as an empty queue.
-async fn read_bytes(resp: Response, on_error: ErrorFn) -> Result<Bytes> {
+async fn read_bytes(resp: Response, on_error: ErrorFn, max: usize) -> Result<Bytes> {
     let status = resp.status();
     if !status.is_success() {
         let body = read_limited(resp, MAX_ERROR_READ).await;
         return Err(on_error(status.as_u16(), &body));
     }
-    let data = resp.bytes().await?;
+    let data = read_capped(resp, max).await?;
     if !data.trim_ascii().is_empty()
         && serde_json::from_slice::<serde::de::IgnoredAny>(&data).is_err()
     {
@@ -933,8 +981,30 @@ async fn read_bytes(resp: Response, on_error: ErrorFn) -> Result<Bytes> {
     Ok(data)
 }
 
-async fn read_json(resp: Response, on_error: ErrorFn) -> Result<Value> {
-    let data = read_bytes(resp, on_error).await?;
+/// Reads a whole body, failing once it passes `max` bytes. A Content-Length over the limit fails before
+/// anything is read.
+pub(crate) async fn read_capped(mut resp: Response, max: usize) -> Result<Bytes> {
+    let too_large = || Error::ResponseTooLarge { limit: max };
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+/// Collects ids given as any iterator of strings.
+pub(crate) fn strings(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    ids.into_iter().map(|s| s.as_ref().to_string()).collect()
+}
+
+async fn read_json(resp: Response, on_error: ErrorFn, max: usize) -> Result<Value> {
+    let data = read_bytes(resp, on_error, max).await?;
     parse_json(&data)
 }
 
@@ -1010,7 +1080,7 @@ mod tests {
         assert_eq!(c.url(&["..."], &[]).unwrap().path(), "/comfy/...");
         let c = Client::new("http://example.com:8188").unwrap();
         assert_eq!(
-            c.view_url(&FileRef::new("x.png", "")),
+            c.view_url(&FileRef::new("x.png", "")).as_str(),
             "http://example.com:8188/api/view?filename=x.png&subfolder=&type=output"
         );
     }
@@ -1055,6 +1125,18 @@ mod tests {
             .unwrap();
         assert_eq!(c.client_id(), "abc");
         assert!(!format!("{c:?}").contains("example.com"));
+    }
+
+    #[test]
+    fn builder_debug_hides_secrets() {
+        let b = Client::builder("http://u:hunter2@example.com").header("X-Key", "hunter2");
+        let text = format!("{b:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+        assert!(
+            text.contains("X-Key") && text.contains("<redacted>"),
+            "{text}"
+        );
     }
 
     #[test]

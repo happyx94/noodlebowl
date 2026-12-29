@@ -385,7 +385,7 @@ async fn events_stream() {
             mime_type, data, ..
         } => {
             assert_eq!(mime_type, "image/png");
-            assert_eq!(data, b"JPEG");
+            assert_eq!(&data[..], b"JPEG");
         }
         e => panic!("{e:?}"),
     }
@@ -585,6 +585,7 @@ async fn small_calls() {
                 "/api/object_info/Nope" => "{}".into_response(),
                 "/api/view" if q.contains("type=temp") => "file-bytes".into_response(),
                 "/api/view" => (StatusCode::NOT_FOUND, "nope").into_response(),
+                "/api/history" if q == "max_items=1&offset=0" => r#"{"a": {}}"#.into_response(),
                 "/api/history" => {
                     r#"{"b": {"status": {"completed": true, "status_str": "success"}}, "a": {}}"#
                         .into_response()
@@ -604,22 +605,41 @@ async fn small_calls() {
     let mut out = Vec::new();
     assert_eq!(c.download(&temp, &mut out).await.unwrap(), 10);
     assert_eq!(out, b"file-bytes");
+    // Bodies over the size limit fail; download streams and has no limit.
+    let small = Client::builder(c.base_url().as_str())
+        .max_response_size(4)
+        .build()
+        .unwrap();
+    let err = small.view(&temp).await.unwrap_err();
+    assert!(
+        matches!(err, Error::ResponseTooLarge { limit: 4 }),
+        "{err:?}"
+    );
+    let err = small.history(None, None).await.unwrap_err();
+    assert!(matches!(err, Error::ResponseTooLarge { .. }), "{err:?}");
+    let mut out = Vec::new();
+    assert_eq!(small.download(&temp, &mut out).await.unwrap(), 10);
     let err = c.view(&FileRef::new("x.png", "")).await.unwrap_err();
     assert_eq!(err.status(), Some(404));
     assert!(
         c.view_url(&temp)
+            .as_str()
             .ends_with("/api/view?filename=x.png&subfolder=&type=temp")
     );
-    let hs = c.history(5, 0).await.unwrap();
+    let hs = c.history(Some(5), None).await.unwrap();
     assert_eq!(hs.len(), 2);
     assert_eq!(hs[0].prompt_id, "b");
     assert!(hs[0].succeeded());
+    // Offset 0 is sent: it asks for the oldest entries.
+    let oldest = c.history(Some(1), Some(0)).await.unwrap();
+    assert_eq!(oldest.len(), 1);
+    assert_eq!(oldest[0].prompt_id, "a");
     c.free(true, false).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&last.lock().unwrap()).unwrap(),
         json!({"free_memory": false, "unload_models": true})
     );
-    c.delete_from_queue(&[]).await.unwrap();
+    c.delete_from_queue(Vec::<String>::new()).await.unwrap();
     assert_eq!(*last.lock().unwrap(), r#"{"delete":[]}"#);
     c.interrupt(None).await.unwrap();
     assert_eq!(*last.lock().unwrap(), "{}");
@@ -685,6 +705,52 @@ async fn dropped_interrupt(version: &str, want: usize) {
     if want == 2 {
         assert_eq!(s.running, "");
     }
+}
+
+// Dropping the run future while its cleanup is still going doesn't stop the cleanup.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_dropped_during_cleanup_still_cleans_up() {
+    let f = Fake::with(|s| {
+        s.version = "0.50.0".into();
+        s.drop_interrupts = 1;
+    })
+    .await;
+    f.on_prompt(|f, id, s| {
+        f.start(id);
+        s.unwrap()
+            .text(ev("execution_start", json!({"prompt_id": id})));
+    });
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let c = f.client();
+    let wf = save_wf();
+    let mut run = Box::pin(
+        c.run(
+            &wf,
+            RunOptions::new()
+                .prompt_id("mine")
+                .cancel(token.clone())
+                .on_event(move |e| {
+                    if matches!(e, Event::ExecutionStart { .. }) {
+                        t2.cancel();
+                    }
+                    Ok(())
+                }),
+        ),
+    );
+    // Run until the cancel, then a little longer: cleanup is waiting to resend the dropped interrupt.
+    tokio::select! {
+        _ = &mut run => panic!("run finished before it was dropped"),
+        _ = async {
+            token.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        } => {}
+    }
+    drop(run);
+    assert_eq!(f.st().interrupted.len(), 1, "cleanup had not started");
+    let f2 = f.clone();
+    wait_for(move || f2.st().interrupted.len() == 2).await;
+    assert_eq!(f.st().running, "");
 }
 
 #[tokio::test(flavor = "multi_thread")]

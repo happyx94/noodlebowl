@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::{Message, Role};
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::Client;
@@ -20,6 +20,8 @@ use crate::events::Event;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+const MAX_MESSAGE: usize = 64 << 20;
+const MAX_FRAME: usize = 16 << 20;
 
 /// An open websocket from [`Client::events`]. Call [`EventStream::next`] in a loop. Dropping it closes the
 /// socket.
@@ -67,9 +69,13 @@ impl Client {
                 ));
             }
             let io = resp.upgrade().await?;
-            Ok(WebSocketStream::from_raw_socket(io, Role::Client, None).await)
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_MESSAGE))
+                .max_frame_size(Some(MAX_FRAME));
+            Ok(WebSocketStream::from_raw_socket(io, Role::Client, Some(config)).await)
         };
-        let ws = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+        let wait = self.inner.connect_timeout.unwrap_or(CONNECT_TIMEOUT);
+        let ws = tokio::time::timeout(wait, handshake)
             .await
             .map_err(|_| Error::Timeout("websocket handshake"))??;
         let (tx, rx) = mpsc::channel(64);
@@ -92,6 +98,8 @@ async fn pump<S>(
 {
     let mut ping =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    // Anything from the server, pongs included, shows the connection is alive.
+    let mut last_rx = tokio::time::Instant::now();
     loop {
         let ev = tokio::select! {
             _ = stop.cancelled() => {
@@ -99,13 +107,25 @@ async fn pump<S>(
                 return;
             }
             _ = ping.tick() => {
-                if let Err(e) = ws.send(Message::Ping(Default::default())).await {
-                    let _ = tx.send(Err(Error::WebSocket(e))).await;
+                if last_rx.elapsed() >= 2 * PING_INTERVAL {
+                    let _ = tx.send(Err(Error::Timeout("websocket"))).await;
                     return;
                 }
-                continue;
+                let sent = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    r = tokio::time::timeout(PING_INTERVAL, ws.send(Message::Ping(Default::default()))) => r,
+                };
+                let err = match sent {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => Error::from(e),
+                    Err(_) => Error::Timeout("websocket"),
+                };
+                let _ = tx.send(Err(err)).await;
+                return;
             }
-            msg = ws.next() => match msg {
+            msg = ws.next() => {
+                last_rx = tokio::time::Instant::now();
+                match msg {
                 None => return,
                 Some(Ok(Message::Text(t))) => match Event::from_text(t.as_str()) {
                     Some(ev) => Ok(ev),
@@ -114,8 +134,9 @@ async fn pump<S>(
                 Some(Ok(Message::Binary(b))) => Ok(Event::from_binary(&b)),
                 Some(Ok(_)) => continue,
                 Some(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)) => return,
-                Some(Err(e)) => Err(Error::WebSocket(e)),
-            },
+                Some(Err(e)) => Err(Error::from(e)),
+                }
+            }
         };
         let broken = ev.is_err();
         tokio::select! {

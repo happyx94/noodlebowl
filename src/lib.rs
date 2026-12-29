@@ -14,7 +14,10 @@
 //! let entry = client.run(&wf, RunOptions::new()).await?;
 //! for out in entry.files() {
 //!     let png = client.view(&out.file).await?;
-//!     std::fs::write(&out.file.filename, &png)?;
+//!     // The name comes from the server, so keep only the last part.
+//!     if let Some(name) = std::path::Path::new(&out.file.filename).file_name() {
+//!         std::fs::write(name, &png)?;
+//!     }
 //! }
 //! # Ok(())
 //! # }

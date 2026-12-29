@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-29)
 
 First release. A port of the Go client [noodlewok](https://github.com/happyx94/noodlewok):
 
@@ -10,4 +10,5 @@ First release. A port of the Go client [noodlewok](https://github.com/happyx94/n
 - Queue, interrupt, `object_info`, `system_stats`, models and `free`.
 - The jobs API (list, single job, cancel, batch cancel).
 - `cancel_prompt` and `cancel_prompts` on any server version. A run that ends early cancels its prompt the same way, within about 10s.
+- Bodies read into memory are capped at 256 MiB by default (`ClientBuilder::max_response_size`); `download` streams with no cap.
 - Core calls use the `/api` paths and fall back to the old unprefixed ones on servers that only have those.
