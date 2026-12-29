@@ -572,10 +572,7 @@ async fn run_cancel_any_time() {
             t2.cancel();
         });
         let w = sleep_workflow(60.0);
-        let run = c.run(
-            &w,
-            RunOptions::new().prompt_id(&id).cancel(token),
-        );
+        let run = c.run(&w, RunOptions::new().prompt_id(&id).cancel(token));
         let r = tokio::time::timeout(Duration::from_secs(60), run)
             .await
             .unwrap();
@@ -898,10 +895,7 @@ async fn cancel_during_queue_request(at: At) {
     let id = uuid();
     let w = sleep_workflow(60.0);
     let pc = p.client();
-    let run = pc.run(
-        &w,
-        RunOptions::new().prompt_id(&id).cancel(token),
-    );
+    let run = pc.run(&w, RunOptions::new().prompt_id(&id).cancel(token));
     let err = tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .unwrap()
