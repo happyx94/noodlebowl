@@ -22,8 +22,8 @@ use serde_json::json;
 
 use common::serve;
 use noodlebowl::{
-    CancellationToken, Client, Error, Event, FOLDER_INPUT, JobStatus, JobsQuery, QueueOptions,
-    RunOptions, UploadOptions, Workflow,
+    CancellationToken, Client, Error, Event, FOLDER_INPUT, JobPage, JobStatus, JobsQuery,
+    QueueOptions, RunOptions, UploadOptions, Workflow,
 };
 
 fn it_url() -> Option<String> {
@@ -141,6 +141,34 @@ async fn is_running(c: &Client, id: &str) -> bool {
     matches!(c.queue().await, Ok(q) if q.is_running(id))
 }
 
+async fn job_status_is(c: &Client, id: &str, want: JobStatus) -> bool {
+    matches!(c.job(id).await, Ok(Some(j)) if j.status == want)
+}
+
+fn page_has(p: &JobPage, id: &str) -> bool {
+    p.jobs.iter().any(|j| j.id == id)
+}
+
+/// Interrupts `id` from outside the run, again and again while the server lists it as running: one interrupt
+/// sent right as a prompt starts can be dropped.
+fn interrupt_elsewhere(c: Client, id: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut seen = false;
+        while Instant::now() < end {
+            match c.queue().await {
+                Ok(q) if q.is_running(&id) => {
+                    seen = true;
+                    let _ = c.interrupt(Some(id.as_str())).await;
+                }
+                Ok(q) if seen && !q.contains(&id) => return,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
 async fn interrupted_in_history(c: &Client, id: &str) -> bool {
     match c.history_for(id).await {
         Ok(Some(h)) => h
@@ -252,6 +280,44 @@ async fn events_stream() {
     res.unwrap();
 }
 
+// Closing the stream while a next() was waiting on an idle socket finishes quickly, and next() after close
+// reports the stream as closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_close_while_waiting() {
+    let c = client_or_skip!();
+    let mut s = c.events().await.unwrap();
+    // The server sends a status right after connecting; after that an idle socket stays quiet.
+    let first = tokio::time::timeout(Duration::from_secs(10), s.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Some(Event::Status { .. })), "{first:?}");
+    let stop = CancellationToken::new();
+    let stop2 = stop.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop2.cancelled() => break,
+                r = s.next() => {
+                    r.unwrap().expect("socket closed");
+                }
+            }
+        }
+        // Most likely the dropped next() was waiting for an event.
+        s.close().await;
+        let after = s.next().await;
+        s.close().await;
+        after
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.cancel();
+    let after = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("close still blocked 5s after the cancel")
+        .unwrap();
+    assert!(matches!(after, Err(Error::StreamClosed)), "{after:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_workflow_rejected() {
     let c = client_or_skip!();
@@ -354,10 +420,191 @@ async fn run_cancel_while_pending() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Cancelled), "{err:?}");
+    // A wrong interrupt takes a moment to show.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let q = c.queue().await.unwrap();
     assert!(!q.contains(&id), "cancelled prompt still queued");
     assert!(q.is_running(&blocker), "cleanup stopped the other prompt");
+    assert!(c.history_for(&blocker).await.unwrap().is_none());
     assert!(c.history_for(&id).await.unwrap().is_none());
+
+    // Plain delete_from_queue on a pending prompt.
+    let p2 = c
+        .queue_prompt(&sleep_workflow(1.0), &QueueOptions::new())
+        .await
+        .unwrap()
+        .prompt_id;
+    c.delete_from_queue([p2.as_str()]).await.unwrap();
+    let q = c.queue().await.unwrap();
+    assert!(
+        !q.contains(&p2) && q.is_running(&blocker),
+        "after delete_from_queue: {q:?}"
+    );
+
+    // A targeted interrupt for a prompt that isn't running leaves the one that is alone.
+    c.interrupt(Some(p2.as_str())).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        is_running(&c, &blocker).await,
+        "targeted interrupt hit the wrong prompt"
+    );
+    assert!(c.history_for(&blocker).await.unwrap().is_none());
+    c.interrupt(Some(blocker.as_str())).await.unwrap();
+    wait_until(
+        Duration::from_secs(20),
+        "the blocker to be interrupted",
+        || interrupted_in_history(&c, &blocker),
+    )
+    .await;
+    settle(&c).await;
+}
+
+// An on_event error ends the run with that error and stops the prompt the same way a cancel does.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_on_event_error_interrupts() {
+    let c = client_or_skip!();
+    need_sleep_node(&c).await;
+    settle(&c).await;
+    let id = uuid();
+    let w = sleep_workflow(120.0);
+    let run = c.run(
+        &w,
+        RunOptions::new().prompt_id(&id).on_event(|e| {
+            if matches!(e, Event::Executing { node_id: Some(n), .. } if n == "1") {
+                return Err("stop here".into());
+            }
+            Ok(())
+        }),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .unwrap()
+        .unwrap_err();
+    let Error::Callback(cause) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(cause.to_string(), "stop here");
+    wait_until(
+        Duration::from_secs(20),
+        "the prompt to leave the queue",
+        || async { matches!(c.queue().await, Ok(q) if !q.contains(&id)) },
+    )
+    .await;
+    wait_until(
+        Duration::from_secs(20),
+        "an interrupted history entry",
+        || interrupted_in_history(&c, &id),
+    )
+    .await;
+    settle(&c).await;
+}
+
+/// Interrupts the run's prompt from outside and checks the run reports it. `polling` runs it behind the proxy,
+/// so it has no websocket.
+async fn interrupted_elsewhere(polling: bool) {
+    let Some(url) = it_url() else { return };
+    let base = Client::new(&url).unwrap();
+    need_sleep_node(&base).await;
+    settle(&base).await;
+    let p = Proxy::new(&url, |_| {}).await;
+    let c = if polling { p.client() } else { base.clone() };
+    let id = uuid();
+    let bg = interrupt_elsewhere(base.clone(), id.clone());
+    let events = Arc::new(AtomicU64::new(0));
+    let e2 = events.clone();
+    let start = Instant::now();
+    let w = sleep_workflow(120.0);
+    let run = c.run(
+        &w,
+        RunOptions::new()
+            .prompt_id(&id)
+            .poll_interval(Duration::from_millis(500))
+            .on_event(move |_| {
+                e2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .unwrap()
+        .unwrap_err();
+    bg.abort();
+    let Error::ExecutionInterrupted { prompt_id, .. } = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(prompt_id, &id);
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "took {:?} to notice the interrupt",
+        start.elapsed()
+    );
+    let events = events.load(Ordering::SeqCst);
+    if polling {
+        check_polled(&p, events);
+    } else {
+        assert!(events > 0, "no websocket events");
+    }
+    settle(&base).await;
+}
+
+// Someone else interrupts the prompt: the run hears it on the websocket and returns ExecutionInterrupted.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_interrupted_elsewhere() {
+    interrupted_elsewhere(false).await;
+}
+
+// Cancelling at any point, including while the queue request is in flight, doesn't leave the prompt queued or
+// let it run on after the run returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_cancel_any_time() {
+    let c = client_or_skip!();
+    need_sleep_node(&c).await;
+    settle(&c).await;
+    let mut delays: Vec<u64> = (0..=10).chain((15..=45).step_by(5)).collect();
+    delays.extend([60, 80, 100, 150, 200, 300]);
+    let mut reached = 0;
+    for &ms in &delays {
+        let id = uuid();
+        let token = CancellationToken::new();
+        let t2 = token.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            t2.cancel();
+        });
+        let w = sleep_workflow(60.0);
+        let run = c.run(
+            &w,
+            RunOptions::new().prompt_id(&id).cancel(token),
+        );
+        let r = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap();
+        timer.abort();
+        let err = r.unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "delay {ms}ms: {err:?}");
+        // Give a late queue request time to land, then make sure nothing of ours is left.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let q = c.queue().await.unwrap();
+        assert!(
+            !q.contains(&id),
+            "delay {ms}ms: prompt left behind in the queue"
+        );
+        if c.history_for(&id).await.unwrap().is_some() {
+            assert!(
+                interrupted_in_history(&c, &id).await,
+                "delay {ms}ms: prompt finished without being interrupted"
+            );
+            reached += 1;
+        }
+    }
+    eprintln!(
+        "{reached} of {} cancelled runs reached the server",
+        delays.len()
+    );
+    assert!(
+        reached > 0,
+        "no cancelled run reached the server, so this test checked nothing"
+    );
     settle(&c).await;
 }
 
@@ -369,6 +616,8 @@ struct ProxyState {
     jobs_404: bool,
     /// Hold POST /api/prompt and cancel this token instead of forwarding it.
     hold_prompt: Option<CancellationToken>,
+    /// Cancel this token at the given point around POST /api/prompt.
+    cancel_at_prompt: Option<(At, CancellationToken)>,
     held: Option<(Bytes, HeaderMap)>,
     delivered: bool,
     late_status: u16,
@@ -376,6 +625,17 @@ struct ProxyState {
     log: Vec<String>,
     ws_refused: usize,
     history_polls: usize,
+}
+
+/// Where the proxy cancels a run around its queue request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    /// Before the request reaches the server.
+    Before,
+    /// After the server got it, with the answer lost on the way back.
+    Lost,
+    /// After the answer came back.
+    After,
 }
 
 #[derive(Clone)]
@@ -456,6 +716,24 @@ async fn proxy(
         st.lock().unwrap().history_polls += 1;
     }
     if m == Method::POST && path == "/api/prompt" {
+        let at = st.lock().unwrap().cancel_at_prompt.take();
+        if let Some((at, token)) = at {
+            let answer = match at {
+                At::Before => None,
+                _ => forward(&http, &upstream, &m, &uri, &h, body).await.ok(),
+            };
+            token.cancel();
+            if let (At::After, Some((status, ct, b))) = (at, answer) {
+                return (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("content-type", ct)],
+                    b,
+                )
+                    .into_response();
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
         let hold = st.lock().unwrap().hold_prompt.take();
         if let Some(token) = hold {
             st.lock().unwrap().held = Some((body, h));
@@ -607,6 +885,77 @@ async fn run_late_queue_request_old_calls() {
     .await;
 }
 
+/// Cancels a run at `at` around its queue request, including when the server got the prompt but the answer
+/// never came back, and checks the prompt isn't left queued or running on.
+async fn cancel_during_queue_request(at: At) {
+    let Some(url) = it_url() else { return };
+    let base = Client::new(&url).unwrap();
+    need_sleep_node(&base).await;
+    settle(&base).await;
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let p = Proxy::new(&url, move |s| s.cancel_at_prompt = Some((at, t2))).await;
+    let id = uuid();
+    let w = sleep_workflow(60.0);
+    let pc = p.client();
+    let run = pc.run(
+        &w,
+        RunOptions::new().prompt_id(&id).cancel(token),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "{at:?}: {err:?}");
+    assert!(
+        p.st.lock().unwrap().cancel_at_prompt.is_none(),
+        "the queue request never reached the proxy"
+    );
+    wait_until(
+        Duration::from_secs(20),
+        "the prompt to be gone from the queue",
+        || async { matches!(base.queue().await, Ok(q) if !q.contains(&id)) },
+    )
+    .await;
+    let h = base.history_for(&id).await.unwrap();
+    if at == At::Before {
+        assert!(
+            h.is_none(),
+            "prompt reached the server though the request was never sent"
+        );
+    }
+    if h.is_some() {
+        assert!(
+            interrupted_in_history(&base, &id).await,
+            "{at:?}: prompt finished without being interrupted"
+        );
+    }
+    settle(&base).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_cancel_before_queue_request() {
+    cancel_during_queue_request(At::Before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_cancel_queue_answer_lost() {
+    cancel_during_queue_request(At::Lost).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_cancel_after_queue_answer() {
+    cancel_during_queue_request(At::After).await;
+}
+
+fn check_polled(p: &Proxy, events: u64) {
+    assert!(
+        p.st.lock().unwrap().ws_refused >= 1,
+        "the run never tried the websocket, so this didn't test polling"
+    );
+    assert_eq!(events, 0, "got websocket events with the socket refused");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_run_completes() {
     let Some(url) = it_url() else { return };
@@ -679,6 +1028,76 @@ async fn polling_run_cancel_interrupts_running() {
     settle(&base).await;
 }
 
+// A polling run cancelled while its prompt waits behind another one leaves the queue, and the other prompt keeps
+// running.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_run_cancel_while_pending() {
+    let Some(url) = it_url() else { return };
+    let base = Client::new(&url).unwrap();
+    need_sleep_node(&base).await;
+    settle(&base).await;
+    let p = Proxy::new(&url, |_| {}).await;
+    let blocker = base
+        .queue_prompt(&sleep_workflow(120.0), &QueueOptions::new())
+        .await
+        .unwrap()
+        .prompt_id;
+    wait_until(Duration::from_secs(30), "the blocker to start", || {
+        is_running(&base, &blocker)
+    })
+    .await;
+    let id = uuid();
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let (b2, id2) = (base.clone(), id.clone());
+    tokio::spawn(async move {
+        wait_until(
+            Duration::from_secs(30),
+            "the prompt to be queued",
+            || async { matches!(b2.queue().await, Ok(q) if q.is_pending(&id2)) },
+        )
+        .await;
+        t2.cancel();
+    });
+    let events = Arc::new(AtomicU64::new(0));
+    let e2 = events.clone();
+    let w = sleep_workflow(1.0);
+    let pc = p.client();
+    let run = pc.run(
+        &w,
+        RunOptions::new()
+            .prompt_id(&id)
+            .cancel(token)
+            .on_event(move |_| {
+                e2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "{err:?}");
+    check_polled(&p, events.load(Ordering::SeqCst));
+    // A wrong interrupt takes a moment to show.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let q = base.queue().await.unwrap();
+    assert!(!q.contains(&id), "cancelled prompt still queued");
+    assert!(q.is_running(&blocker), "cleanup stopped the other prompt");
+    assert!(base.history_for(&blocker).await.unwrap().is_none());
+    assert!(
+        base.history_for(&id).await.unwrap().is_none(),
+        "cancelled prompt ran anyway"
+    );
+    settle(&base).await;
+}
+
+// Someone else interrupts the prompt: a polling run sees it in history and returns ExecutionInterrupted.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_run_interrupted_elsewhere() {
+    interrupted_elsewhere(true).await;
+}
+
 async fn cancel_prompt_case(legacy: bool) {
     let Some(url) = it_url() else { return };
     let base = Client::new(&url).unwrap();
@@ -721,6 +1140,33 @@ async fn cancel_prompt_case(legacy: bool) {
     // Finished and unknown ids have nothing to cancel.
     assert!(!c.cancel_prompt(&running).await.unwrap());
     assert!(!c.cancel_prompt(&uuid()).await.unwrap());
+    assert!(
+        base.history_for(&pending).await.unwrap().is_none(),
+        "cancelled pending prompt ran anyway"
+    );
+
+    // Right as it starts, when a single interrupt can be dropped.
+    let fresh = base
+        .queue_prompt(&sleep_workflow(60.0), &QueueOptions::new())
+        .await
+        .unwrap()
+        .prompt_id;
+    let end = Instant::now() + Duration::from_secs(30);
+    while !is_running(&base, &fresh).await {
+        assert!(Instant::now() < end, "the fresh prompt never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(c.cancel_prompt(&fresh).await.unwrap());
+    assert!(
+        !is_running(&base, &fresh).await,
+        "cancel_prompt returned while the fresh prompt still ran"
+    );
+    wait_until(
+        Duration::from_secs(20),
+        "an interrupted history entry",
+        || interrupted_in_history(&base, &fresh),
+    )
+    .await;
     let log = p.st.lock().unwrap().log.clone();
     let used_jobs = log.iter().any(|l| l == "POST /api/jobs/ID/cancel");
     let used_old = log.iter().any(|l| l == "POST /api/interrupt");
@@ -738,28 +1184,31 @@ async fn cancel_prompt_old_calls() {
     cancel_prompt_case(true).await;
 }
 
-// Three pending prompts and a running one: cancel the running one and two pending ones, leave the third.
-#[tokio::test(flavor = "multi_thread")]
-async fn cancel_prompts_mixed() {
-    let c = client_or_skip!();
-    need_sleep_node(&c).await;
-    settle(&c).await;
+// A running prompt and three pending ones: cancel the running one and two pending ones, leave the third. The
+// result lists exactly the ids that were cancelled, in the order given.
+async fn cancel_prompts_case(legacy: bool) {
+    let Some(url) = it_url() else { return };
+    let base = Client::new(&url).unwrap();
+    need_sleep_node(&base).await;
+    settle(&base).await;
+    let p = Proxy::new(&url, |s| s.jobs_404 = legacy).await;
+    let c = p.client();
     let mut ids = Vec::new();
     for secs in [120.0, 1.0, 1.0, 1.0] {
         ids.push(
-            c.queue_prompt(&sleep_workflow(secs), &QueueOptions::new())
+            base.queue_prompt(&sleep_workflow(secs), &QueueOptions::new())
                 .await
                 .unwrap()
                 .prompt_id,
         );
     }
     wait_until(Duration::from_secs(30), "the first prompt to start", || {
-        is_running(&c, &ids[0])
+        is_running(&base, &ids[0])
     })
     .await;
     let gone = uuid();
     let got = c
-        .cancel_prompts(&[
+        .cancel_prompts([
             ids[0].as_str(),
             ids[2].as_str(),
             gone.as_str(),
@@ -768,19 +1217,52 @@ async fn cancel_prompts_mixed() {
         .await
         .unwrap();
     assert_eq!(got, [ids[0].clone(), ids[2].clone(), ids[1].clone()]);
+    let q = base.queue().await.unwrap();
+    assert!(
+        !q.contains(&ids[0]) && !q.contains(&ids[1]) && !q.contains(&ids[2]),
+        "a cancelled prompt is still queued or running: {q:?}"
+    );
+    wait_until(
+        Duration::from_secs(20),
+        "an interrupted history entry",
+        || interrupted_in_history(&base, &ids[0]),
+    )
+    .await;
     // The one left runs to the end.
     let left = ids[3].clone();
     wait_until(
         Duration::from_secs(60),
         "the remaining prompt to finish",
-        || async { matches!(c.history_for(&left).await, Ok(Some(h)) if h.succeeded()) },
+        || async { matches!(base.history_for(&left).await, Ok(Some(h)) if h.succeeded()) },
     )
     .await;
-    assert!(c.history_for(&ids[1]).await.unwrap().is_none());
-    assert!(c.history_for(&ids[2]).await.unwrap().is_none());
-    settle(&c).await;
+    assert!(base.history_for(&ids[1]).await.unwrap().is_none());
+    assert!(base.history_for(&ids[2]).await.unwrap().is_none());
+    // Finished and unknown ids have nothing to cancel.
+    assert!(
+        c.cancel_prompts([ids[0].as_str(), gone.as_str()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let log = p.st.lock().unwrap().log.clone();
+    let used_jobs = log.iter().any(|l| l == "POST /api/jobs/ID/cancel");
+    let used_old = log.iter().any(|l| l == "POST /api/interrupt");
+    assert_eq!((used_jobs, used_old), (!legacy, legacy), "{log:?}");
+    settle(&base).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_prompts_jobs_api() {
+    cancel_prompts_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_prompts_old_calls() {
+    cancel_prompts_case(true).await;
+}
+
+// A job shows up as in progress, then completed with its outputs. A job behind it shows up as pending.
 #[tokio::test(flavor = "multi_thread")]
 async fn jobs_lifecycle() {
     let c = client_or_skip!();
@@ -794,38 +1276,129 @@ async fn jobs_lifecycle() {
         )
         .await
         .unwrap();
+
+    // The sleep job holds the queue long enough to see the second one wait behind it.
+    let sleeper = c
+        .queue_prompt(&sleep_workflow(12.0), &QueueOptions::new())
+        .await
+        .unwrap()
+        .prompt_id;
+    wait_until(Duration::from_secs(30), "the sleep job to run", || {
+        job_status_is(&c, &sleeper, JobStatus::InProgress)
+    })
+    .await;
+    let wf = format!("noodlebowl-it-{}", uuid());
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "extra_pnginfo".into(),
+        json!({"workflow": {"id": wf.clone()}}),
+    );
     let id = uuid();
     let w = invert_workflow(
         &r.input_path(),
         &format!("noodlebowl_jobs_{}", &uuid()[..8]),
     );
+    c.queue_prompt(&w, &QueueOptions::new().prompt_id(&id).extra_data(extra))
+        .await
+        .unwrap();
+    let j = c.job(&id).await.unwrap().expect("queued job not found");
     assert!(
-        c.run(&w, RunOptions::new().prompt_id(&id))
-            .await
-            .unwrap()
-            .succeeded()
+        j.status == JobStatus::Pending && j.workflow_id == wf && j.created.is_some(),
+        "{j:?}"
     );
-    let page = c
-        .jobs(&JobsQuery::new().status(JobStatus::Completed).limit(50))
+    let pending = c
+        .jobs(&JobsQuery::new().status(JobStatus::Pending))
         .await
         .unwrap();
     assert!(
-        page.jobs.iter().any(|j| j.id == id),
-        "finished job not listed"
+        page_has(&pending, &id) && !page_has(&pending, &sleeper),
+        "{pending:?}"
     );
-    let j = c.job(&id).await.unwrap().expect("job not found");
-    assert_eq!(j.status, JobStatus::Completed);
-    assert!(j.created.is_some() && j.ended.is_some(), "{j:?}");
+    let running = c
+        .jobs(&JobsQuery::new().status(JobStatus::InProgress))
+        .await
+        .unwrap();
+    assert!(
+        page_has(&running, &sleeper) && !page_has(&running, &id),
+        "{running:?}"
+    );
+
+    wait_until(
+        Duration::from_secs(120),
+        "the saver job to complete",
+        || job_status_is(&c, &id, JobStatus::Completed),
+    )
+    .await;
+    let j = c.job(&id).await.unwrap().expect("finished job not found");
+    assert!(
+        j.outputs_count >= 1
+            && j.preview_output.is_some()
+            && j.execution_status.is_some()
+            && j.workflow.is_some()
+            && j.failure().is_none(),
+        "{j:?}"
+    );
+    let created = j.created.expect("no create time");
+    let started = j.started.expect("no start time");
+    let ended = j.ended.expect("no end time");
+    assert!(created <= started && started <= ended, "{j:?}");
     let files = j.files();
     assert!(
         files.len() == 1 && files[0].node_id == "3" && files[0].kind == "images",
         "{files:?}"
     );
     assert!(!c.view(&files[0].file).await.unwrap().is_empty());
-    assert!(c.job(&uuid()).await.unwrap().is_none());
 
-    // A running job is cancelled by the jobs call and ends up cancelled. Wait for the node itself to run
-    // first: an interrupt sent the moment a prompt is listed as running can be lost.
+    // Newest first by default; the sleep job was created just before the saver.
+    let page = c
+        .jobs(&JobsQuery::new().status(JobStatus::Completed).limit(1))
+        .await
+        .unwrap();
+    assert!(
+        page.jobs.len() == 1
+            && page.jobs[0].id == id
+            && page.has_more
+            && page.total >= 2
+            && page.limit == 1,
+        "{page:?}"
+    );
+    let page = c
+        .jobs(
+            &JobsQuery::new()
+                .status(JobStatus::Completed)
+                .limit(1)
+                .offset(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        page.jobs.len() == 1 && page.jobs[0].id == sleeper && page.offset == 1,
+        "{page:?}"
+    );
+    let by_wf = c.jobs(&JobsQuery::new().workflow_id(&wf)).await.unwrap();
+    assert!(
+        by_wf.total == 1 && by_wf.jobs.len() == 1 && by_wf.jobs[0].id == id,
+        "{by_wf:?}"
+    );
+    let err = c
+        .jobs(&JobsQuery::new().status(JobStatus::Other("nope".into())))
+        .await
+        .unwrap_err();
+    assert!(
+        err.status() == Some(400) && !err.is_jobs_unsupported(),
+        "{err:?}"
+    );
+    settle(&c).await;
+}
+
+// cancel_job interrupts a running job, which then reads as cancelled. A second cancel is a no-op.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_cancel_running() {
+    let c = client_or_skip!();
+    need_sleep_node(&c).await;
+    settle(&c).await;
+    // Wait for the node itself to run first: an interrupt sent the moment a prompt is listed as running can be
+    // lost.
     let mut s = c.events().await.unwrap();
     let run = uuid();
     c.queue_prompt(&sleep_workflow(120.0), &QueueOptions::new().prompt_id(&run))
@@ -849,17 +1422,97 @@ async fn jobs_lifecycle() {
     .await
     .unwrap();
     s.close().await;
+    let j = c.job(&run).await.unwrap().expect("running job not found");
+    assert_eq!(j.status, JobStatus::InProgress);
     assert!(c.cancel_job(&run).await.unwrap());
-    wait_until(Duration::from_secs(30), "the job to end", || async {
-        matches!(c.job(&run).await, Ok(Some(j)) if j.status == JobStatus::Cancelled)
+    wait_until(Duration::from_secs(30), "a cancelled job", || {
+        job_status_is(&c, &run, JobStatus::Cancelled)
     })
     .await;
+    let j = c.job(&run).await.unwrap().expect("cancelled job not found");
+    assert!(j.failure().is_none() && j.ended.is_some(), "{j:?}");
+    let cancelled = c
+        .jobs(&JobsQuery::new().status(JobStatus::Cancelled))
+        .await
+        .unwrap();
+    assert!(page_has(&cancelled, &run), "cancelled job not listed");
     assert!(!c.cancel_job(&run).await.unwrap());
-    let other = uuid();
+    settle(&c).await;
+}
+
+// cancel_jobs drops a pending job and stops a running one; finished and unknown ids are no-ops.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_cancel_batch() {
+    let c = client_or_skip!();
+    need_sleep_node(&c).await;
+    settle(&c).await;
+    let done = uuid();
+    c.run(&sleep_workflow(0.0), RunOptions::new().prompt_id(&done))
+        .await
+        .unwrap();
+    let unknown = uuid();
     assert!(
-        !c.cancel_jobs(&[run.as_str(), other.as_str()])
+        !c.cancel_jobs([done.as_str(), unknown.as_str()])
+            .await
+            .unwrap(),
+        "finished and unknown ids"
+    );
+
+    let running = uuid();
+    c.queue_prompt(
+        &sleep_workflow(120.0),
+        &QueueOptions::new().prompt_id(&running),
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(30), "the first job to run", || {
+        job_status_is(&c, &running, JobStatus::InProgress)
+    })
+    .await;
+    let pending = uuid();
+    c.queue_prompt(
+        &sleep_workflow(120.0),
+        &QueueOptions::new().prompt_id(&pending),
+    )
+    .await
+    .unwrap();
+    assert!(
+        c.cancel_jobs([pending.as_str(), done.as_str()])
             .await
             .unwrap()
     );
+    // A dequeued job never ran, so it has no history and the server forgets it.
+    assert!(
+        c.job(&pending).await.unwrap().is_none(),
+        "dequeued job still known"
+    );
+    let j = c.job(&running).await.unwrap().expect("running job gone");
+    assert_eq!(
+        j.status,
+        JobStatus::InProgress,
+        "running job hit by the batch"
+    );
+
+    // Retry while the node may not have started yet; an early interrupt can be lost.
+    wait_until(Duration::from_secs(30), "a cancelled job", || async {
+        let _ = c.cancel_jobs([running.as_str()]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        job_status_is(&c, &running, JobStatus::Cancelled).await
+    })
+    .await;
+    let err = c
+        .cancel_jobs([done.as_str(), "NOT-A-UUID"])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
     settle(&c).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_not_found() {
+    let c = client_or_skip!();
+    let id = uuid();
+    assert!(c.job(&id).await.unwrap().is_none());
+    assert!(!c.cancel_job(&id).await.unwrap());
+    assert!(!c.cancel_jobs([id.as_str()]).await.unwrap());
 }

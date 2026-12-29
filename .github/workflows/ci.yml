@@ -148,7 +148,7 @@ jobs:
           test ${PIPESTATUS[0]} -eq 0
       - name: Check the tests ran
         run: |
-          grep -q "test result: ok. 13 passed" it.log
+          grep -q "test result: ok. 26 passed" it.log
       - name: No unprefixed routes used
         run: |
           if grep -n "without the /api prefix" comfyui.log; then echo "the client called a deprecated unprefixed route"; exit 1; fi
