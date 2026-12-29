@@ -13,6 +13,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: cargo-audit
+      # No Cargo.lock in a library repo, so audit the versions a fresh build picks.
+      - run: cargo generate-lockfile
+      - run: cargo audit
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
