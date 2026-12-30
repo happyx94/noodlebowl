@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 (2026-12-30)
+
+- `model_metadata` reads the metadata block of a `.safetensors` model file through `/api/view_metadata`. Values that aren't strings come back as JSON text. A missing file, a name that doesn't end in `.safetensors` or a file without metadata gives a 404 `Error::Http`.
+- A new integration test reads a small fixture model from `models/loras` on a real ComfyUI.
+
 ## 0.2.0 (2026-12-30)
 
 - Saved workflows and other user data files: `user_files` lists a folder such as `workflows` (optionally with subfolders) and returns paths you can pass straight back; `read_user_file`, `write_user_file`, `move_user_file` and `delete_user_file` work on single files. Write and move don't replace an existing file unless `UserFileOptions::overwrite` is set. A missing file gives `Error::UserFileNotFound`, a refused overwrite `Error::UserFileExists`; both carry the `HttpError`. An empty path, `.`, `..` or one starting with `/` gives `Error::InvalidArgument`. Moving onto an existing folder needs `overwrite`, like moving onto a file. Errors keep the server's reason phrase (such as "Invalid filename") when the body is empty.

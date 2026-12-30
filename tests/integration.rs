@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Without COMFYUI_URL they are skipped; set COMFYUI_REQUIRED=1 to fail instead. The cancel tests need
-//! testdata/comfyui/noodlebowl_sleep.py copied into the server's custom_nodes folder.
+//! testdata/comfyui/noodlebowl_sleep.py copied into the server's custom_nodes folder, and the model metadata
+//! test needs testdata/comfyui/noodlebowl_meta.safetensors in its models/loras folder.
 
 mod common;
 
@@ -1619,4 +1620,22 @@ async fn web_app_settings() {
     assert_eq!(all.get(&format!("{id}.b")), Some(&json!("x")));
     assert!(all.contains_key(&id));
     assert_eq!(all.get(&format!("{id}.c")), Some(&json!(1)));
+}
+
+// Model metadata: reads the __metadata__ block of testdata/comfyui/noodlebowl_meta.safetensors, which CI copies
+// into ComfyUI's models/loras folder, and checks that a missing file and a non-.safetensors name both get a 404.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_metadata() {
+    let c = client_or_skip!();
+    let m = c
+        .model_metadata("loras", "noodlebowl_meta.safetensors")
+        .await
+        .unwrap();
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert_eq!(m["ss_base_model_version"], "sdxl_base_v1-0");
+    assert_eq!(m["ss_output_name"], "noodlewok-fixture");
+    for name in ["noodlebowl_missing.safetensors", "noodlebowl_meta.ckpt"] {
+        let err = c.model_metadata("loras", name).await.unwrap_err();
+        assert_eq!(err.status(), Some(404), "{name}: {err:?}");
+    }
 }

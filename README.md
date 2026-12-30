@@ -10,7 +10,7 @@ Unofficial. Not affiliated with or endorsed by Comfy Org. It talks to the server
 
 ```toml
 [dependencies]
-noodlebowl = "0.1"
+noodlebowl = "0.3"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }
 ```
 
@@ -102,7 +102,7 @@ Core calls go to the `/api` paths, which every tagged ComfyUI release serves; Co
 | `upload_image`, `upload_mask` | `/api/upload/image`, `/api/upload/mask` |
 | `object_info`, `object_info_for` | `/api/object_info` |
 | `system_stats` | `/api/system_stats` |
-| `model_folders`, `models`, `embeddings` | `/api/models`, `/api/embeddings` |
+| `model_folders`, `models`, `model_metadata`, `embeddings` | `/api/models`, `/api/view_metadata`, `/api/embeddings` |
 | `free` | `POST /api/free` |
 | `jobs`, `job`, `cancel_job`, `cancel_jobs` | `/api/jobs` |
 | `user_files`, `read_user_file`, `write_user_file`, `move_user_file`, `delete_user_file` | `/api/userdata` |

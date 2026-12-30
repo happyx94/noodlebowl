@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -712,6 +713,38 @@ impl Client {
     /// Model file names in one folder.
     pub async fn models(&self, folder: &str) -> Result<Vec<String>> {
         self.string_list(&["models", folder]).await
+    }
+
+    /// The `__metadata__` block of a `.safetensors` model file, such as the training details stored in a LoRA.
+    /// `filename` may include a subfolder, like `sdxl/style.safetensors`. Values are normally strings; any
+    /// other value comes back as its JSON text (`42`, `null`). The server answers 404, as [`Error::Http`], for
+    /// a missing file, a name that doesn't end in `.safetensors`, or a file without metadata.
+    pub async fn model_metadata(
+        &self,
+        folder: &str,
+        filename: &str,
+    ) -> Result<HashMap<String, String>> {
+        let v = self
+            .call(
+                Method::GET,
+                &["view_metadata", folder],
+                &[("filename", filename.to_string())],
+                None,
+                http_error,
+            )
+            .await?;
+        match v {
+            Value::Object(m) => Ok(m
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => (k, s),
+                    other => (k, other.to_string()),
+                })
+                .collect()),
+            _ => Err(Error::UnexpectedResponse(
+                "/view_metadata response is not a JSON object".into(),
+            )),
+        }
     }
 
     /// Embedding names.

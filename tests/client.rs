@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::any;
 use serde_json::{Value, json};
@@ -573,14 +573,34 @@ async fn upload() {
 async fn small_calls() {
     let last = Arc::new(Mutex::new(String::new()));
     let l = last.clone();
-    let url = serve(Router::new().fallback(any(move |uri: Uri, body: Bytes| {
-        let l = l.clone();
-        async move {
-            *l.lock().unwrap() = String::from_utf8_lossy(&body).to_string();
-            let q = uri.query().unwrap_or("");
-            match uri.path() {
+    const METADATA: &str = r#"{"ss_base_model_version":"sdxl_base_v1-0","ss_tag_frequency":"{\"a\":1}","custom_number":42,"nothing":null}"#;
+    let url = serve(
+        Router::new().fallback(any(move |method: Method, uri: Uri, body: Bytes| {
+            let l = l.clone();
+            async move {
+                *l.lock().unwrap() = String::from_utf8_lossy(&body).to_string();
+                let q = uri.query().unwrap_or("");
+                match uri.path() {
                 "/api/models" => r#"["checkpoints","loras"]"#.into_response(),
                 "/api/models/loras" => "[]".into_response(),
+                "/api/view_metadata/loras" if method != Method::GET => {
+                    StatusCode::METHOD_NOT_ALLOWED.into_response()
+                }
+                "/api/view_metadata/loras" => {
+                    let name = url::form_urlencoded::parse(q.as_bytes())
+                        .find(|(k, _)| k == "filename")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    match name.as_str() {
+                        "missing.safetensors" => {
+                            (StatusCode::NOT_FOUND, "no metadata").into_response()
+                        }
+                        "null.safetensors" => "null".into_response(),
+                        "sub/x.safetensors" => METADATA.into_response(),
+                        _ => (StatusCode::BAD_REQUEST, format!("metadata filename {name:?}"))
+                            .into_response(),
+                    }
+                }
                 "/api/object_info/KSampler" => r#"{"KSampler": {"input": {}}}"#.into_response(),
                 "/api/object_info/Nope" => "{}".into_response(),
                 "/api/view" if q.contains("type=temp") => "file-bytes".into_response(),
@@ -592,12 +612,38 @@ async fn small_calls() {
                 }
                 _ => "{}".into_response(),
             }
-        }
-    })))
+            }
+        })),
+    )
     .await;
     let c = Client::new(&url).unwrap();
     assert_eq!(c.model_folders().await.unwrap(), ["checkpoints", "loras"]);
     assert!(c.models("loras").await.unwrap().is_empty());
+    let m = c
+        .model_metadata("loras", "sub/x.safetensors")
+        .await
+        .unwrap();
+    assert_eq!(m.len(), 4, "{m:?}");
+    assert_eq!(m["ss_base_model_version"], "sdxl_base_v1-0");
+    assert_eq!(m["ss_tag_frequency"], r#"{"a":1}"#);
+    assert_eq!(m["custom_number"], "42");
+    assert_eq!(m["nothing"], "null");
+    let err = c
+        .model_metadata("loras", "missing.safetensors")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Http(h) if h.status == 404),
+        "metadata 404: {err:?}"
+    );
+    let err = c
+        .model_metadata("loras", "null.safetensors")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::UnexpectedResponse(_)),
+        "metadata null: {err:?}"
+    );
     assert!(c.object_info_for("KSampler").await.unwrap().is_some());
     assert!(c.object_info_for("Nope").await.unwrap().is_none());
     let temp = FileRef::new("x.png", FOLDER_TEMP);

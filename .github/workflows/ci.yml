@@ -151,6 +151,7 @@ jobs:
         working-directory: comfyui
         run: |
           cp ../testdata/comfyui/noodlebowl_sleep.py custom_nodes/
+          cp ../testdata/comfyui/noodlebowl_meta.safetensors models/loras/
           nohup python main.py --cpu --listen 127.0.0.1 --port 8188 > ../comfyui.log 2>&1 &
           for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:8188/api/system_stats > /dev/null; then echo "up after ${i}s"; exit 0; fi
@@ -166,7 +167,7 @@ jobs:
           test ${PIPESTATUS[0]} -eq 0
       - name: Check the tests ran
         run: |
-          grep -q "test result: ok. 28 passed" it.log
+          grep -q "test result: ok. 29 passed" it.log
       - name: No unprefixed routes used
         run: |
           if grep -n "without the /api prefix" comfyui.log; then echo "the client called a deprecated unprefixed route"; exit 1; fi
