@@ -40,6 +40,7 @@ mod jobs;
 mod json;
 mod models;
 mod run;
+mod userdata;
 mod workflow;
 mod ws;
 
@@ -55,6 +56,7 @@ pub use models::{
 };
 pub use run::RunOptions;
 pub use tokio_util::sync::CancellationToken;
+pub use userdata::{UserFile, UserFileOptions, UserFilesOptions};
 pub use workflow::Workflow;
 pub use ws::EventStream;
 

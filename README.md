@@ -105,6 +105,8 @@ Core calls go to the `/api` paths, which every tagged ComfyUI release serves; Co
 | `model_folders`, `models`, `embeddings` | `/api/models`, `/api/embeddings` |
 | `free` | `POST /api/free` |
 | `jobs`, `job`, `cancel_job`, `cancel_jobs` | `/api/jobs` |
+| `user_files`, `read_user_file`, `write_user_file`, `move_user_file`, `delete_user_file` | `/api/userdata` |
+| `settings`, `setting`, `set_setting`, `set_settings` | `/api/settings` |
 
 JSON answers and `view` are read into memory up to 256 MiB; change that with `ClientBuilder::max_response_size`. `download` streams to any `AsyncWrite` and has no limit, so use it for big files.
 
@@ -139,6 +141,47 @@ if let Some(j) = client.job(&prompt_id).await? {
 
 `job` adds outputs for finished jobs, and `files` lists them like a history entry does. `cancel_job` and `cancel_jobs` interrupt a running job or take a pending one off the queue. `cancel_jobs` only takes lowercase UUIDs, like the server, and checks them before sending. The list and single-job calls need ComfyUI 0.6.0 or newer, the `cancelled` status 0.9.0 and the cancel calls 0.26.0. On an older server the calls fail with `Error::JobsUnsupported`.
 
+## Saved workflows and other user files
+
+ComfyUI keeps each user's files in a user data folder on the server: the workflows saved from the web app (under `workflows/`), `comfy.settings.json`, templates and so on. These calls read and write that folder, so you can back up saved workflows, push a workflow into a server's sidebar, or clean up old ones.
+
+```rust,ignore
+use noodlebowl::{Error, UserFileOptions, UserFilesOptions};
+
+let files = match client.user_files("workflows", &UserFilesOptions::new().recurse(true)).await {
+    Ok(files) => files,
+    Err(Error::UserFileNotFound(_)) => Vec::new(), // nothing saved yet; the folder comes with the first save
+    Err(e) => return Err(e),
+};
+for f in &files {
+    let data = client.read_user_file(&f.path).await?; // f.path includes "workflows/"
+    let dst = std::path::Path::new("backup").join(&f.path);
+    std::fs::create_dir_all(dst.parent().unwrap())?;
+    std::fs::write(dst, &data)?;
+}
+
+// Shows up in the web app's workflow sidebar. Fails with Error::UserFileExists if the file
+// is already there; pass UserFileOptions::new().overwrite(true) to replace it.
+client.write_user_file("workflows/portrait.json", raw, &UserFileOptions::new()).await?;
+```
+
+`move_user_file` renames or moves a file and `delete_user_file` removes one. Write and move create missing folders, and neither replaces an existing file unless `overwrite` is set. With `overwrite` set, moving onto an existing folder puts the file inside it; without it you get `Error::UserFileExists`. Listing or writing creates the parent folders of the path on the server even when the call fails, and listing a path that is a file gives an empty list. Paths are relative to the user folder; an empty one, `.`, `..` or one starting with `/` gives `Error::InvalidArgument`, and the server refuses paths that lead outside the folder with a 403. A missing file or folder gives `Error::UserFileNotFound`. A proxy that doesn't forward these paths also answers 404, so it ends up there too. `read_user_file` reads into memory up to `max_response_size`.
+
+Workflows saved from the web app are in the UI format (nodes and links), not the API format that `run` takes. Use the web app's "Export (API)" for a workflow you want to run from code.
+
+Settings are the web app's settings, keyed by id:
+
+```rust,ignore
+let palette = client.setting("Comfy.ColorPalette").await?; // None if not set
+client.set_setting("Comfy.ColorPalette", "dark").await?;
+```
+
+On a server started with `--multi-user`, ComfyUI picks the user from the `Comfy-User` header, so pass it with `ClientBuilder::header("Comfy-User", id)`. Without that flag every request uses the default user. With it, an id the server doesn't know gets an error, not the default user's files.
+
+`setting` returns `None` both for a setting that was never set and one set to null; there's no call to remove a setting. The server rewrites the whole settings file on each save without a lock, so two saves at the same time can lose one change.
+
+A `/` inside a path is sent as `%2F`, the way the web app sends it. Avoid a `%` followed by two hex digits in file and folder names (`50%25.json`, say): ComfyUI decodes those twice. Errors keep the server's reason phrase when the body is empty, so a file name the file system refuses reads `HTTP 400: Invalid filename...`.
+
 ## Auth and proxies
 
 ComfyUI has no auth of its own. If yours sits behind a reverse proxy that needs a header, pass it:
@@ -158,7 +201,7 @@ rustls is on by default. It uses aws-lc-rs, which builds C code, so some targets
 ## Compatibility
 
 - Rust 1.85 or newer.
-- Tested in CI against ComfyUI v0.50.0 on CPU: upload, run, websocket events, download, a rejected prompt, cancelling a run while it runs or waits in the queue, a queue request that lands after cleanup's first pass (on the jobs API and the older calls), runs without a websocket, the jobs API, and `cancel_prompt` and `cancel_prompts`.
+- Tested in CI against ComfyUI v0.50.0 on CPU: upload, run, websocket events, download, a rejected prompt, cancelling a run while it runs or waits in the queue, a queue request that lands after cleanup's first pass (on the jobs API and the older calls), runs without a websocket, the jobs API, `cancel_prompt` and `cancel_prompts`, and user data files and settings.
 
 ## Other languages
 

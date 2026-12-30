@@ -24,7 +24,7 @@ pub(crate) const CANCEL_UNKNOWN: u8 = 0;
 pub(crate) const CANCEL_JOBS_API: u8 = 1;
 pub(crate) const CANCEL_LEGACY: u8 = 2;
 
-const MAX_ERROR_READ: usize = 64 << 10;
+pub(crate) const MAX_ERROR_READ: usize = 64 << 10;
 
 /// The default for `ClientBuilder::max_response_size`: 256 MiB.
 pub(crate) const DEFAULT_MAX_RESPONSE_SIZE: usize = 256 << 20;

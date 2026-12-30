@@ -23,7 +23,7 @@ use serde_json::json;
 use common::serve;
 use noodlebowl::{
     CancellationToken, Client, Error, Event, FOLDER_INPUT, JobPage, JobStatus, JobsQuery,
-    QueueOptions, RunOptions, UploadOptions, Workflow,
+    QueueOptions, RunOptions, UploadOptions, UserFileOptions, UserFilesOptions, Workflow,
 };
 
 fn it_url() -> Option<String> {
@@ -1509,4 +1509,114 @@ async fn job_not_found() {
     assert!(c.job(&id).await.unwrap().is_none());
     assert!(!c.cancel_job(&id).await.unwrap());
     assert!(!c.cancel_jobs([id.as_str()]).await.unwrap());
+}
+
+// User data files: write, refuse to overwrite, read, list, move and delete, in a folder of their own under
+// workflows/ so the web app's sidebar would list them. A fresh folder each run, so leftovers from a failed run
+// don't get in the way; empty folders can't be removed through the API.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_data_files() {
+    let c = client_or_skip!();
+    let dir = format!("workflows/noodlebowl-it-{}", &uuid()[..8]);
+    let name = format!("{dir}/my flow ü.json");
+    let body = br#"{"nodes": [], "links": []}"#;
+    let no = UserFileOptions::new();
+    let yes = UserFileOptions::new().overwrite(true);
+    let all = UserFilesOptions::new().recurse(true);
+
+    let err = c.user_files(&dir, &all).await.unwrap_err();
+    assert!(
+        matches!(err, Error::UserFileNotFound(_)),
+        "missing folder: {err:?}"
+    );
+
+    let f = c.write_user_file(&name, &body[..], &no).await.unwrap();
+    assert_eq!(f.path, name);
+    assert_eq!(f.size, body.len() as u64);
+    assert!(f.modified.is_some());
+    let err = c.write_user_file(&name, "{}", &no).await.unwrap_err();
+    assert!(
+        matches!(err, Error::UserFileExists(_)),
+        "second write: {err:?}"
+    );
+    assert_eq!(&c.read_user_file(&name).await.unwrap()[..], &body[..]);
+
+    let b = format!("{dir}/sub/b.json");
+    c.write_user_file(&b, "{}", &no).await.unwrap();
+    let f = c.write_user_file(&b, "[]", &yes).await.unwrap();
+    assert_eq!(f.size, 2);
+    assert_eq!(&c.read_user_file(&b).await.unwrap()[..], b"[]");
+
+    let top = c.user_files(&dir, &UserFilesOptions::new()).await.unwrap();
+    assert_eq!(top.len(), 1, "{top:?}");
+    assert_eq!(top[0].path, name);
+    let mut paths: Vec<String> = c
+        .user_files(&dir, &all)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    paths.sort();
+    let mut want = vec![name.clone(), b.clone()];
+    want.sort();
+    assert_eq!(paths, want);
+
+    let renamed = format!("{dir}/renamed/c.json");
+    let moved = c.move_user_file(&top[0].path, &renamed, &no).await.unwrap();
+    assert_eq!(moved.path, renamed);
+    assert_eq!(moved.size, body.len() as u64);
+    let err = c.move_user_file(&b, &renamed, &no).await.unwrap_err();
+    assert!(
+        matches!(err, Error::UserFileExists(_)),
+        "move onto a file: {err:?}"
+    );
+    let err = c.read_user_file(&name).await.unwrap_err();
+    assert!(
+        matches!(err, Error::UserFileNotFound(_)),
+        "read after move: {err:?}"
+    );
+    assert_eq!(&c.read_user_file(&renamed).await.unwrap()[..], &body[..]);
+
+    for p in [&renamed, &b] {
+        c.delete_user_file(p).await.unwrap();
+    }
+    let err = c.delete_user_file(&b).await.unwrap_err();
+    assert!(
+        matches!(err, Error::UserFileNotFound(_)),
+        "second delete: {err:?}"
+    );
+    assert!(c.user_files(&dir, &all).await.unwrap().is_empty());
+
+    let err = c
+        .read_user_file("../comfy.settings.json")
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(403), "outside the user folder: {err:?}");
+    // A name longer than the file system allows fails with the message only in the reason phrase.
+    let long = format!("{dir}/{}.json", "n".repeat(300));
+    let err = c.write_user_file(&long, "{}", &no).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Http(h) if h.status == 400 && h.message.starts_with("HTTP 400: Invalid filename")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_app_settings() {
+    let c = client_or_skip!();
+    let id = format!("Noodlebowl.Test.{}", &uuid()[..8]);
+    assert_eq!(c.setting(&id).await.unwrap(), None);
+    c.set_setting(&id, json!({"n": 3})).await.unwrap();
+    assert_eq!(c.setting(&id).await.unwrap(), Some(json!({"n": 3})));
+    let mut m = serde_json::Map::new();
+    m.insert(format!("{id}.b"), json!("x"));
+    c.set_settings(&m).await.unwrap();
+    c.set_settings(json!({ format!("{id}.c"): 1 }))
+        .await
+        .unwrap();
+    let all = c.settings().await.unwrap();
+    assert_eq!(all.get(&format!("{id}.b")), Some(&json!("x")));
+    assert!(all.contains_key(&id));
+    assert_eq!(all.get(&format!("{id}.c")), Some(&json!(1)));
 }

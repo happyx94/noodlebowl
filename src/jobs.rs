@@ -208,7 +208,7 @@ impl Job {
     }
 }
 
-fn ms_time(v: Option<&Value>) -> Option<SystemTime> {
+pub(crate) fn ms_time(v: Option<&Value>) -> Option<SystemTime> {
     let ms = v?.as_f64()?;
     if ms <= 0.0 {
         return None;

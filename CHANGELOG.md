@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (2026-12-30)
+
+- Saved workflows and other user data files: `user_files` lists a folder such as `workflows` (optionally with subfolders) and returns paths you can pass straight back; `read_user_file`, `write_user_file`, `move_user_file` and `delete_user_file` work on single files. Write and move don't replace an existing file unless `UserFileOptions::overwrite` is set. A missing file gives `Error::UserFileNotFound`, a refused overwrite `Error::UserFileExists`; both carry the `HttpError`. An empty path, `.`, `..` or one starting with `/` gives `Error::InvalidArgument`. Moving onto an existing folder needs `overwrite`, like moving onto a file. Errors keep the server's reason phrase (such as "Invalid filename") when the body is empty.
+- Web app settings: `settings`, `setting`, `set_setting` and `set_settings`.
+- Two new integration tests cover both against a real ComfyUI, including a path with a space and a non-ASCII letter, overwrites, refused overwrites, a path outside the user folder and a name the file system refuses.
+
 ## 0.1.0 (2026-12-29)
 
 First release. A port of the Go client [noodlewok](https://github.com/happyx94/noodlewok):

@@ -53,6 +53,14 @@ pub enum Error {
     /// `/api/jobs/{id}` need ComfyUI 0.6.0 or newer; the cancel calls need 0.26.0 or newer.
     #[error("server doesn't support this jobs API call ({})", .0.message)]
     JobsUnsupported(HttpError),
+    /// The user data file or folder doesn't exist (HTTP 404). A 404 from a proxy that doesn't forward the user
+    /// data paths can't be told apart from a missing file, so it ends up here too.
+    #[error("user data file not found ({})", .0.message)]
+    UserFileNotFound(HttpError),
+    /// The target user data file already exists and
+    /// [`UserFileOptions::overwrite`](crate::UserFileOptions::overwrite) wasn't set (HTTP 409).
+    #[error("user data file already exists ({})", .0.message)]
+    UserFileExists(HttpError),
     /// A response this crate couldn't make sense of.
     #[error("unexpected response: {0}")]
     UnexpectedResponse(String),
@@ -136,11 +144,14 @@ impl From<WorkflowError> for Error {
 }
 
 impl Error {
-    /// The HTTP status for [`Error::Http`], [`Error::PromptRejected`], [`Error::JobsUnsupported`] and
-    /// [`Error::WebSocketUnsupported`].
+    /// The HTTP status for [`Error::Http`], [`Error::PromptRejected`], [`Error::JobsUnsupported`],
+    /// [`Error::UserFileNotFound`], [`Error::UserFileExists`] and [`Error::WebSocketUnsupported`].
     pub fn status(&self) -> Option<u16> {
         match self {
-            Error::Http(h) | Error::JobsUnsupported(h) => Some(h.status),
+            Error::Http(h)
+            | Error::JobsUnsupported(h)
+            | Error::UserFileNotFound(h)
+            | Error::UserFileExists(h) => Some(h.status),
             Error::PromptRejected(p) => Some(p.status),
             Error::WebSocketUnsupported { status } => Some(*status),
             _ => None,
